@@ -130,12 +130,12 @@ idf_build_set_property(COMPILE_DEFINITIONS "I2SLINK_LINE_COUNT=12" APPEND)
 |---|---|---|
 | `I2SLINK_LINE_COUNT` | 5 | Frame size. The wire cycle is 108 + 72 × n bytes and the payload 64 × n − 28: 5 gives 292 bytes, 12 gives 740, 20 gives 1,252, 27 gives 1,700. |
 | `I2SLINK_FRAMES_PER_SECOND` | 200000 | Wire rate; BCLK is 32 × this. Must divide 5,000,000 (or 7,500,000 on IDF 6). |
-| `I2SLINK_RX_BCLK_INVERT` | 0 | Sample RX on BCLK's falling edge instead of its rising one. |
 
 **These are per end:**
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `I2SLINK_RX_BCLK_INVERT` | 0 | The RX sampling edge of an end whose config leaves `rx_edge` at `I2SLINK_RX_EDGE_DEFAULT`: 1 BCLK's falling edge, 0 its rising one. `rx_edge` sets it per end at run time; the peers needn't agree. |
 | `I2SLINK_TX_AUTO_SYNC_CODE` | 1 | Build the TX auto sync and slot tuning code. 0 saves IRAM on an end that never sets `tx_auto_sync`. |
 | `I2SLINK_HOT_SECTION` | (unset) | Put the polling loops in this section instead of plain IRAM, for projects that place their hot code with a linker fragment. |
 | `I2SLINK_POLL_DELAY` | 200 | Idle-poll pacing, in loop iterations of about 2 CPU cycles each. Keeps polling from saturating SRAM shared with the other core. |

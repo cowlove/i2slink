@@ -124,11 +124,13 @@ extern "C" {
  * minute; 200,000 was clean again). Sweep on the final boards. */
 #define I2SLINK_FRAMES_PER_SECOND 200000U
 #endif
-/* Sample RX data on the falling BCLK edge (1) instead of the rising one
- * (0), at both ends of the link: like the frame rate, the two peers must
- * agree, so it is set here rather than per config. Rising won at every
- * rate in the sweep above; which edge wins depends on the wiring and the
- * rate, so measure both when either changes. */
+/* The default RX sampling edge, for an end whose config leaves rx_edge at
+ * I2SLINK_RX_EDGE_DEFAULT: the falling BCLK edge (1) or the rising one (0).
+ * Each end picks its own (rx_edge): the peers needn't agree, since the
+ * lock search finds the bit phase either way. Which edge is clean depends
+ * on that end's wiring and the rate: measure both when either changes.
+ * Rising won at every rate in the sweep above; on one later pair each end
+ * was clean on a different edge at the top rate. */
 #ifndef I2SLINK_RX_BCLK_INVERT
 #define I2SLINK_RX_BCLK_INVERT 0
 #endif
@@ -141,13 +143,21 @@ typedef enum {
     I2SLINK_CLOCK_FOLLOWER,  /* takes BCLK from the source */
 } i2slink_clock_t;
 
+typedef enum {
+    I2SLINK_RX_EDGE_DEFAULT = 0,   /* I2SLINK_RX_BCLK_INVERT's */
+    I2SLINK_RX_EDGE_RISING,
+    I2SLINK_RX_EDGE_FALLING,
+} i2slink_rx_edge_t;
+
 typedef struct {
     i2slink_clock_t clock;
     int i2s_port;             /* I2S_NUM_0 or I2S_NUM_1: both channels live on it */
     int bclk_gpio;            /* source: output; follower: input */
     int tx_gpio;              /* this end's data out */
     int rx_gpio;              /* this end's data in */
-    /* (The RX sampling edge is I2SLINK_RX_BCLK_INVERT, above.) */
+    /* The BCLK edge this end samples RX on: this end's wiring decides (it
+     * needn't match the peer's). DEFAULT: I2SLINK_RX_BCLK_INVERT's. */
+    i2slink_rx_edge_t rx_edge;
     /* Link-fault timeout: how long read() keeps trying while it gets no
      * clean copy at all (no lock, no beam, torn or CRC-failing copies)
      * before returning that fault. Internal to framing; the client's wait

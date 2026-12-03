@@ -1619,13 +1619,19 @@ static i2s_chan_config_t chan_config(int port, i2s_role_t role)
  * ~8% of its data in testing), so each keeps its own clocking: the
  * source's TX is a master driving BCLK, every other channel a slave
  * sampling BCLK from the pad. */
+static bool rx_falling(const i2slink_config_t *config)
+{
+    return config->rx_edge == I2SLINK_RX_EDGE_DEFAULT ? I2SLINK_RX_BCLK_INVERT != 0
+                                                      : config->rx_edge == I2SLINK_RX_EDGE_FALLING;
+}
+
 static esp_err_t channels_create(i2slink_t *link, const i2slink_config_t *config)
 {
     const bool source = config->clock == I2SLINK_CLOCK_SOURCE;
     i2s_chan_config_t chan = chan_config(config->i2s_port, I2S_ROLE_SLAVE);
     RETURN_ON_ERROR(i2s_new_channel(&chan, NULL, &link->rx));
     i2s_std_config_t std = std_config(config, I2S_GPIO_UNUSED, config->rx_gpio);
-    std.gpio_cfg.invert_flags.bclk_inv = I2SLINK_RX_BCLK_INVERT;
+    std.gpio_cfg.invert_flags.bclk_inv = rx_falling(config);
     RETURN_ON_ERROR(i2s_channel_init_std_mode(link->rx, &std));
     chan = chan_config(config->i2s_port, source ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE);
     RETURN_ON_ERROR(i2s_new_channel(&chan, &link->tx, NULL));
@@ -1785,7 +1791,7 @@ esp_err_t i2slink_init(i2slink_t **out, const i2slink_config_t *config)
              source ? "clock source" : "clock follower", config->i2s_port,
              (unsigned)I2SLINK_FRAMES_PER_SECOND,
              CLOCK_SOURCE_MHZ, config->bclk_gpio, config->tx_gpio, config->rx_gpio,
-             I2SLINK_RX_BCLK_INVERT ? " (RX on falling edge)" : "",
+             rx_falling(config) ? " (RX on falling edge)" : " (RX on rising edge)",
              config->loopback ? ", loopback" : TX_SYNC(link) ? ", TX frame auto sync" : "", (unsigned)N,
              (unsigned)I2SLINK_CYCLE_US, (unsigned)I2SLINK_DESC_COUNT, (unsigned)DESC_BYTES,
              (unsigned)I2SLINK_PAYLOAD_BYTES);
