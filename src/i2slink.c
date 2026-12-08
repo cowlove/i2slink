@@ -33,18 +33,45 @@ _Static_assert(I2SLINK_DESC_COUNT <= I2S_DMA_RX_PROGRESS_MAX_DESC, "too many des
 _Static_assert(N - REGION_RAW_MAX >= 3U * DESC_BYTES - 1U,
                "VSYNC too short for beam racing with these descriptors");
 
+/* The clock source's MCLK: MCLK_MULTIPLE x the frame rate, an integer
+ * division (at least 2) of the source; BCLK is MCLK / (MCLK_MULTIPLE / 32).
+ * 256 up to 468,750 frames/s (15 MHz BCLK); above that a lower multiple
+ * keeps MCLK within the divider's reach: 128 for 625,000 (20 MHz BCLK) and
+ * 937,500 (30 MHz), 64 for 1,250,000 (40 MHz). */
 #if I2SLINK_FRAMES_PER_SECOND <= 312500U && 5000000U % I2SLINK_FRAMES_PER_SECOND == 0U
 #define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M */
 #define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 256U
 #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 468750U && \
     7500000U % I2SLINK_FRAMES_PER_SECOND == 0U
 #define CLOCK_SOURCE I2S_CLK_SRC_PLL_240M
 #define CLOCK_SOURCE_MHZ 240
+#define MCLK_MULTIPLE 256U
+#elif I2SLINK_FRAMES_PER_SECOND <= 625000U && 1250000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M */
+#define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 128U
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 937500U && \
+    1875000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_PLL_240M
+#define CLOCK_SOURCE_MHZ 240
+#define MCLK_MULTIPLE 128U
+#elif I2SLINK_FRAMES_PER_SECOND <= 1250000U && 2500000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M */
+#define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 64U
 #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
-#error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500) or 7,500,000 (<= 468,750)"
+#error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500), 7,500,000 (<= 468,750), 1,250,000 (<= 625,000), 1,875,000 (<= 937,500) or 2,500,000 (<= 1,250,000)"
 #else
 #error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500) on ESP-IDF 5.x (no 240 MHz I2S source)"
 #endif
+/* The follower's (all-slave) module clock: 96 x the frame rate as tested
+ * (3 x BCLK), less where that passes half the source. */
+#define FOLLOWER_MCLK_MULTIPLE                                                            \
+    (96U * I2SLINK_FRAMES_PER_SECOND <= CLOCK_SOURCE_MHZ * 500000U                       \
+         ? 96U                                                                            \
+         : (CLOCK_SOURCE_MHZ * 500000U / I2SLINK_FRAMES_PER_SECOND) / 8U * 8U)
+_Static_assert(FOLLOWER_MCLK_MULTIPLE >= 64U, "the follower's module clock under 2 x BCLK");
 
 #define LEN_MASK 0x00FFF000U    /* RX descriptor word 0: the length field */
 #define CPU_MHZ ((uint32_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ)
@@ -1599,9 +1626,10 @@ static i2s_std_config_t std_config(const i2slink_config_t *config, int dout, int
         },
     };
     std.clk_cfg.clk_src = CLOCK_SOURCE;
+    std.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)MCLK_MULTIPLE;
     if (config->clock == I2SLINK_CLOCK_FOLLOWER) {
         /* Follower (all-slave) channels: the module clock it was tested with. */
-        std.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)96;
+        std.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)FOLLOWER_MCLK_MULTIPLE;
     }
     return std;
 }
