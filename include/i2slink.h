@@ -107,10 +107,12 @@ extern "C" {
 /* I2S frames (two 16-bit slots) per second; BCLK = 32 x this. Must divide
  * 5,000,000 (up to 312,500, from the 160 MHz I2S source) or, on ESP-IDF 6.x
  * only, 7,500,000 (up to 468,750, from the 240 MHz source, which IDF 5.x
- * does not offer); above that, with a lower MCLK multiple (i2slink.c):
- * 1,250,000 (up to 625,000: 20 MHz BCLK), 1,875,000 (IDF 6.x, up to
- * 937,500: 30 MHz) or 2,500,000 (up to 1,250,000: 40 MHz). The higher rates
- * are for short PCB traces between the two chips (untested on jumper wires).
+ * does not offer). 468,750 (15 MHz BCLK) is the ceiling: a slave channel (the
+ * follower's, and the clock source's RX) needs its module clock at least
+ * 8 x BCLK (the ESP32-S3's slave mode; IDF clamps bclk_div to 8), and that
+ * clock is the source divided by at least 2: 240 MHz / 2 / 8 = 15 MHz. A
+ * lower MCLK multiple only helps the master (tried 2026-12-08: at 625,000
+ * the follower's channel init failed, "sample rate is too large").
  * Swept on two DevKitC boards joined by jumper wires, 60 s of a
  * request/response stress test at each rate; requests/s with the rising /
  * falling RX edge: 200,000 321 / 283; 250,000 380 / 223; 312,500 461 / 218;
