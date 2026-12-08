@@ -33,18 +33,69 @@ _Static_assert(I2SLINK_DESC_COUNT <= I2S_DMA_RX_PROGRESS_MAX_DESC, "too many des
 _Static_assert(N - REGION_RAW_MAX >= 3U * DESC_BYTES - 1U,
                "VSYNC too short for beam racing with these descriptors");
 
+/* The master's (the clock source's TX) clocking: MCLK = MCLK_MULTIPLE x the
+ * frame rate, the source divided by 2 or more; BCLK = MCLK / (MCLK_MULTIPLE /
+ * 32). 256 up to 468,750 frames/s; above that, experimental (see
+ * I2SLINK_SLAVE_CLOCK_FPS), 128 or 64. */
 #if I2SLINK_FRAMES_PER_SECOND <= 312500U && 5000000U % I2SLINK_FRAMES_PER_SECOND == 0U
 #define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M */
 #define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 256U
 #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 468750U && \
     7500000U % I2SLINK_FRAMES_PER_SECOND == 0U
 #define CLOCK_SOURCE I2S_CLK_SRC_PLL_240M
 #define CLOCK_SOURCE_MHZ 240
+#define MCLK_MULTIPLE 256U
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 625000U && \
+    1250000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M: 20 MHz BCLK */
+#define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 128U
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 937500U && \
+    1875000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_PLL_240M     /* 30 MHz BCLK */
+#define CLOCK_SOURCE_MHZ 240
+#define MCLK_MULTIPLE 128U
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && I2SLINK_FRAMES_PER_SECOND <= 1250000U && \
+    2500000U % I2SLINK_FRAMES_PER_SECOND == 0U
+#define CLOCK_SOURCE I2S_CLK_SRC_DEFAULT      /* PLL_F160M: 40 MHz BCLK */
+#define CLOCK_SOURCE_MHZ 160
+#define MCLK_MULTIPLE 64U
 #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
-#error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500) or 7,500,000 (<= 468,750)"
+#error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500) or 7,500,000 (<= 468,750); experimental: 625,000, 937,500, 1,250,000"
 #else
 #error "I2SLINK_FRAMES_PER_SECOND must divide 5,000,000 (<= 312,500) on ESP-IDF 5.x (no 240 MHz I2S source)"
 #endif
+
+/* A slave channel (the follower's two, the source's RX) samples BCLK from its
+ * pad with its own module clock, which IDF sets from the configured rate
+ * alone: 8 x BCLK at that rate (bclk_div clamped to 8, the S3's documented
+ * slave minimum), the source divided by 2 or more. So the rate a slave is
+ * configured with sets only its sampling clock: 256 x I2SLINK_SLAVE_CLOCK_FPS,
+ * that clock's ratio to the real BCLK 8 x SLAVE_CLOCK_FPS / FRAMES_PER_SECOND.
+ * The default: the link's rate up to 468,750 (8 x, as always), else 468,750
+ * (the 240 MHz source's fastest: 120 MHz; 6 x at 625,000, 4 x at 937,500, 3 x
+ * at 1,250,000: below the documented 8 x, an experiment). Set lower to probe
+ * the ratio at a working rate (e.g. 234,375 at 468,750: 4 x). */
+#ifndef I2SLINK_SLAVE_CLOCK_FPS
+#if I2SLINK_FRAMES_PER_SECOND <= 468750U
+#define I2SLINK_SLAVE_CLOCK_FPS I2SLINK_FRAMES_PER_SECOND
+#else
+#define I2SLINK_SLAVE_CLOCK_FPS 468750U
+#endif
+#endif
+#if I2SLINK_SLAVE_CLOCK_FPS == I2SLINK_FRAMES_PER_SECOND
+#define SLAVE_CLOCK_SOURCE CLOCK_SOURCE
+#define SLAVE_CLOCK_SOURCE_MHZ CLOCK_SOURCE_MHZ
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define SLAVE_CLOCK_SOURCE I2S_CLK_SRC_PLL_240M
+#define SLAVE_CLOCK_SOURCE_MHZ 240
+#else
+#define SLAVE_CLOCK_SOURCE I2S_CLK_SRC_DEFAULT
+#define SLAVE_CLOCK_SOURCE_MHZ 160
+#endif
+_Static_assert(256ULL * I2SLINK_SLAVE_CLOCK_FPS * 2ULL <= SLAVE_CLOCK_SOURCE_MHZ * 1000000ULL,
+               "I2SLINK_SLAVE_CLOCK_FPS: the slave's module clock (256 x it) over half its source");
 
 #define LEN_MASK 0x00FFF000U    /* RX descriptor word 0: the length field */
 #define CPU_MHZ ((uint32_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ)
@@ -1584,10 +1635,10 @@ void i2slink_stats(const i2slink_t *link, i2slink_stats_t *stats)
         if (err_ != ESP_OK) return err_;     \
     } while (0)
 
-static i2s_std_config_t std_config(const i2slink_config_t *config, int dout, int din)
+static i2s_std_config_t std_config(const i2slink_config_t *config, int dout, int din, bool master)
 {
     i2s_std_config_t std = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(I2SLINK_FRAMES_PER_SECOND),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(master ? I2SLINK_FRAMES_PER_SECOND : I2SLINK_SLAVE_CLOCK_FPS),
         .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                     I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
@@ -1598,11 +1649,11 @@ static i2s_std_config_t std_config(const i2slink_config_t *config, int dout, int
             .din = din,
         },
     };
-    std.clk_cfg.clk_src = CLOCK_SOURCE;
-    if (config->clock == I2SLINK_CLOCK_FOLLOWER) {
-        /* Follower (all-slave) channels: the module clock it was tested with. */
-        std.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)96;
-    }
+    /* A slave's mclk_multiple is unused (its module clock is 8 x the
+     * configured rate's BCLK: above). */
+    std.clk_cfg.clk_src = master ? CLOCK_SOURCE : SLAVE_CLOCK_SOURCE;
+    std.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)MCLK_MULTIPLE;
+    (void)config;
     return std;
 }
 
@@ -1630,12 +1681,12 @@ static esp_err_t channels_create(i2slink_t *link, const i2slink_config_t *config
     const bool source = config->clock == I2SLINK_CLOCK_SOURCE;
     i2s_chan_config_t chan = chan_config(config->i2s_port, I2S_ROLE_SLAVE);
     RETURN_ON_ERROR(i2s_new_channel(&chan, NULL, &link->rx));
-    i2s_std_config_t std = std_config(config, I2S_GPIO_UNUSED, config->rx_gpio);
+    i2s_std_config_t std = std_config(config, I2S_GPIO_UNUSED, config->rx_gpio, false);
     std.gpio_cfg.invert_flags.bclk_inv = rx_falling(config);
     RETURN_ON_ERROR(i2s_channel_init_std_mode(link->rx, &std));
     chan = chan_config(config->i2s_port, source ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE);
     RETURN_ON_ERROR(i2s_new_channel(&chan, &link->tx, NULL));
-    std = std_config(config, config->tx_gpio, I2S_GPIO_UNUSED);
+    std = std_config(config, config->tx_gpio, I2S_GPIO_UNUSED, source);
     RETURN_ON_ERROR(i2s_channel_init_std_mode(link->tx, &std));
     /* The pad is shared: keep its input enabled for RX (the source's TX
      * drives it as an output). */
@@ -1795,6 +1846,13 @@ esp_err_t i2slink_init(i2slink_t **out, const i2slink_config_t *config)
              config->loopback ? ", loopback" : TX_SYNC(link) ? ", TX frame auto sync" : "", (unsigned)N,
              (unsigned)I2SLINK_CYCLE_US, (unsigned)I2SLINK_DESC_COUNT, (unsigned)DESC_BYTES,
              (unsigned)I2SLINK_PAYLOAD_BYTES);
+    /* config.log, not ESP_LOG: an app may run with IDF logging disabled. */
+    link->log("i2slink: %u frames/s, BCLK %u kHz; slave sampling clock %u kHz (%u.%u x BCLK)%s\n",
+              (unsigned)I2SLINK_FRAMES_PER_SECOND, (unsigned)(32U * I2SLINK_FRAMES_PER_SECOND / 1000U),
+              (unsigned)(256U * I2SLINK_SLAVE_CLOCK_FPS / 1000U),
+              (unsigned)(8U * I2SLINK_SLAVE_CLOCK_FPS / I2SLINK_FRAMES_PER_SECOND),
+              (unsigned)(80U * I2SLINK_SLAVE_CLOCK_FPS / I2SLINK_FRAMES_PER_SECOND % 10U),
+              8U * I2SLINK_SLAVE_CLOCK_FPS < 8U * I2SLINK_FRAMES_PER_SECOND ? " (under 8 x: experimental)" : "");
     log_placement(link);
     *out = link;
     return ESP_OK;
