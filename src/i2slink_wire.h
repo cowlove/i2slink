@@ -153,6 +153,44 @@ static inline IRAM_ATTR bool wire_is_aligned(unsigned phase, unsigned lane)
     return (phase | lane) == 0U;
 }
 
+/* Aligned bytes [j, j + n) (j and n even) at any lock, a 16-bit sample at a
+ * time. Ring sample k (wire bytes 2k, 2k + 1, MSB first) is memory halfword
+ * k, little-endian; the aligned stream is the raw one delayed by
+ * b = 8 * lane + phase bits (0..15), so aligned sample k is the 16 bits at
+ * bit b of raw samples k and k + 1 taken as one 32-bit word. The same bytes
+ * as decode_at() byte by byte, without its three modulo operations per
+ * byte (the per-byte decode let the DMA overtake it on hardware: torn
+ * windows, and the unaligned end ran ~10% fewer round trips at 1,250,000
+ * frames/s). */
+typedef uint16_t i2slink_sample_t __attribute__((may_alias, aligned(2)));
+/* raw must be 2-byte aligned (the rings and cycles are 16-byte aligned, the
+ * logical cycle a heap block): one 16-bit load, not two byte loads. */
+static inline IRAM_ATTR uint32_t ring_sample(const uint8_t *raw, size_t k)
+{
+    return ((const i2slink_sample_t *)raw)[k];
+}
+
+__attribute__((unused)) static IRAM_ATTR void wire_decode_shifted(const uint8_t *raw, unsigned phase,
+                                                                  unsigned lane, size_t j, uint8_t *out,
+                                                                  size_t n)
+{
+    const unsigned b = 8U * lane + phase;
+    const i2slink_sample_t *ring = (const i2slink_sample_t *)raw;
+    size_t k = (j % N) / 2U;
+    uint32_t cur = ring[k];
+    for (size_t i = 0U; i + 1U < n; i += 2U) {
+        if (++k == N / 2U) {
+            k = 0U;
+        }
+        const uint32_t next = ring[k];
+        const uint32_t v = (((cur << 16) | next) << b) >> 16;
+        out[i] = (uint8_t)v;   /* out: any alignment (the caller's payload) */
+        out[i + 1U] = (uint8_t)(v >> 8);
+        cur = next;
+    }
+}
+_Static_assert(I2SLINK_CYCLE_BYTES % 2U == 0U, "whole 16-bit samples");
+
 /* ---- Decoding under a lock (phase, lane, marker) ---- */
 static inline IRAM_ATTR size_t wire_aligned_of(uint16_t marker, size_t tx_offset)
 {
@@ -170,6 +208,12 @@ __attribute__((unused)) static IRAM_ATTR uint32_t wire_decode_u32(const uint8_t 
             value |= (uint32_t)raw[(j + byte) % N] << (8U * byte);
         }
         return value;
+    }
+    if ((j & 1U) == 0U) {
+        uint8_t bytes[4];
+        wire_decode_shifted(raw, phase, lane, j, bytes, 4U);
+        return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) |
+               ((uint32_t)bytes[3] << 24);
     }
     for (unsigned byte = 0U; byte < 4U; ++byte) {
         value |= (uint32_t)decode_at(raw, phase, lane, j + byte) << (8U * byte);
@@ -213,6 +257,28 @@ __attribute__((unused)) static IRAM_ATTR bool wire_framing_ok(const uint8_t *raw
         }
         return any == 0U;
     }
+    if ((marker & 1U) == 0U) {
+        /* Word-wise (every valid lock: d = marker - VSYNC is even): the
+         * token, then the pulse in chunks. Run on every window copy, so the
+         * per-byte decode here cost the unaligned end ~20 us a read. */
+        uint8_t chunk[20];
+        wire_decode_shifted(raw, phase, lane, marker, chunk, I2SLINK_HSYNC_BYTES);
+        uint8_t any = 0U;
+        for (size_t byte = 0U; byte < I2SLINK_HSYNC_BYTES; ++byte) {   /* no memcmp: ROM, off main's hot allowlist */
+            any |= (uint8_t)(chunk[byte] ^ hsync[byte]);
+        }
+        if (any != 0U) {
+            return false;
+        }
+        for (size_t at = 0U; at < I2SLINK_VSYNC_BYTES; at += sizeof chunk) {
+            const size_t take = I2SLINK_VSYNC_BYTES - at < sizeof chunk ? I2SLINK_VSYNC_BYTES - at : sizeof chunk;
+            wire_decode_shifted(raw, phase, lane, (size_t)marker + N - I2SLINK_VSYNC_BYTES + at, chunk, take);
+            for (size_t byte = 0U; byte < take; ++byte) {
+                any |= chunk[byte];
+            }
+        }
+        return any == 0U;
+    }
     for (size_t byte = 0U; byte < I2SLINK_HSYNC_BYTES; ++byte) {
         if (decode_at(raw, phase, lane, (size_t)marker + byte) != hsync[byte]) {
             return false;
@@ -225,6 +291,7 @@ __attribute__((unused)) static IRAM_ATTR bool wire_framing_ok(const uint8_t *raw
     }
     return true;
 }
+_Static_assert(I2SLINK_HSYNC_BYTES % 2U == 0U && I2SLINK_VSYNC_BYTES % 2U == 0U, "even sync spans");
 
 /* The first n bytes of one stream run, decoded into out. runs_init() must
  * have run. */
@@ -245,7 +312,12 @@ __attribute__((unused)) static IRAM_ATTR void wire_decode_run_n(const uint8_t *r
         }
         return;
     }
-    for (size_t byte = 0U; byte < n; ++byte) {
+    size_t done = 0U;
+    if ((j & 1U) == 0U) {   /* always, under a valid lock (d even, runs word-aligned) */
+        done = n & ~(size_t)1U;
+        wire_decode_shifted(raw, phase, lane, j, out, done);
+    }
+    for (size_t byte = done; byte < n; ++byte) {
         out[byte] = decode_at(raw, phase, lane, j + byte);
     }
 }

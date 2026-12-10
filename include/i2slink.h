@@ -196,6 +196,10 @@ typedef enum {
 
 typedef struct {
     uint32_t writes;          /* versions written */
+    uint32_t write_cycles_max;    /* i2slink_write()'s longest, CPU cycles */
+    uint64_t write_cycles_total;  /* and all of them (mean = total / writes) */
+    uint64_t write_bytes_total;   /* payload bytes written */
+    uint64_t write_render_cycles; /* of write_cycles_total: rendering the shifted TX (tx_auto_sync) */
     uint32_t hints_true;      /* hint() returned true */
     uint32_t reads_new, reads_timeout, reads_torn, reads_crc, reads_no_lock, reads_stalled;
     uint32_t immediate;       /* reads that found the beam window already open */

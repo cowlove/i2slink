@@ -269,6 +269,16 @@ static void tx_cycle_init(i2slink_t *link, const char tag[4])
 #define I2SLINK_TX_AUTO_SYNC_CODE 1
 #endif
 #define TX_SYNC(link) (I2SLINK_TX_AUTO_SYNC_CODE && (link)->tx_logical != NULL)
+/* Slot tuning and announced moves (placing the frame, below) are a further
+ * part of the auto-sync code: an end that syncs only its bit phase and lane
+ * (the peer's decode) can set I2SLINK_SLOT_TUNE_CODE to 0 and keep them, and
+ * their 64-bit arithmetic and trace log, out of its IRAM. */
+#ifndef I2SLINK_SLOT_TUNE_CODE
+#define I2SLINK_SLOT_TUNE_CODE I2SLINK_TX_AUTO_SYNC_CODE
+#endif
+#if I2SLINK_SLOT_TUNE_CODE && !I2SLINK_TX_AUTO_SYNC_CODE
+#error "I2SLINK_SLOT_TUNE_CODE needs I2SLINK_TX_AUTO_SYNC_CODE"
+#endif
 
 #define REPORT_NO_LOCK 0xFFFFU
 #define CYCLE_BITS (8U * N)
@@ -313,43 +323,66 @@ __attribute__((unused)) static inline IRAM_ATTR uint8_t logical_wire(const i2sli
 
 /* Render tx_logical[a, a + length) (a and length even: memory and wire
  * ranges are then the same set) into tx_cycle, delayed by tx_shift bits.
- * Only that range's bits are written: the partial bytes at its ends are
- * merged, so a neighbour (H beside the report) never changes early. */
+ * Only that range's bits are written: the partial samples at its ends are
+ * merged, so a neighbour (H beside the report) never changes early.
+ * A 16-bit sample at a time (ring_sample(): memory halfword k, MSB first on
+ * the wire), as the RX decode: physical sample m is the 16 logical bits
+ * from bit 16 m - tx_shift, two logical samples and one shift. */
 __attribute__((unused)) static IRAM_ATTR void tx_render(i2slink_t *link, size_t a, size_t length)
 {
-    const size_t s8 = link->tx_shift / 8U;
-    const unsigned sb = link->tx_shift % 8U;
-    const size_t count = length + (sb ? 1U : 0U);
-    uint8_t *out = link->tx_cycle;
-    const uint8_t *in = link->tx_logical;
-    /* Physical wire byte q takes its bits from logical byte u = q - s8 (and,
-     * with a partial shift, sb bits of the one before, MSB first). Both
-     * indexes step by one and wrap by hand: no division in the loop (it
-     * was three per byte, ~100 cycles a byte at 240 MHz). */
-    size_t q = (a + s8) % N;
-    size_t u = a % N;
-    size_t before = u == 0U ? N - 1U : u - 1U;
-    for (size_t index = 0U; index < count; ++index) {
-        uint8_t v = in[u ^ 1U];
-        uint8_t mask = 0xFFU;
-        if (sb) {
-            v = (uint8_t)((in[before ^ 1U] << (8U - sb)) | (v >> sb));
-            if (index == 0U) {
-                mask = (uint8_t)(0xFFU >> sb);
-            } else if (index == count - 1U) {
-                mask = (uint8_t)(0xFFU << (8U - sb));
-            }
-        }
-        uint8_t *byte = &out[q ^ 1U];
-        *byte = (uint8_t)((*byte & ~mask) | (v & mask));
-        before = u;
-        if (++u == N) {
-            u = 0U;
-        }
-        if (++q == N) {
-            q = 0U;
-        }
+    const uint32_t shift = link->tx_shift;
+    const uint32_t k = shift / 16U, r = shift % 16U;
+    const uint32_t first = 8U * (uint32_t)a + shift;   /* physical bits, not reduced */
+    const uint32_t end = first + 8U * (uint32_t)length;
+    const uint32_t m_first = first / 16U, m_last = (end - 1U) / 16U;
+    const unsigned lo = first % 16U, hi = end - 16U * m_last;   /* hi: 1..16 */
+    const i2slink_sample_t *in = (const i2slink_sample_t *)link->tx_logical;
+    i2slink_sample_t *out = (i2slink_sample_t *)link->tx_cycle;
+    const unsigned sh = 16U - r;   /* 1..16: r = 0 keeps just the current sample */
+    size_t pm = m_first % (N / 2U);
+    size_t li = (m_first - k) % (N / 2U);
+    uint32_t prev = in[li == 0U ? N / 2U - 1U : li - 1U];
+    /* One sample, its bits outside mask kept (the range's partial ends). */
+#define RENDER_ONE(mask)                                                     \
+    do {                                                                     \
+        const uint32_t cur_ = in[li];                                        \
+        const uint32_t v_ = (((prev << 16) | cur_) << sh) >> 16;             \
+        prev = cur_;                                                         \
+        out[pm] = (uint16_t)((out[pm] & ~(mask)) | (v_ & (mask)));           \
+        if (++li == N / 2U) li = 0U;                                         \
+        if (++pm == N / 2U) pm = 0U;                                         \
+    } while (0)
+    const uint32_t first_mask = 0xFFFFU >> lo;
+    const uint32_t last_mask = (0xFFFFU << (16U - hi)) & 0xFFFFU;
+    const uint32_t samples = m_last - m_first + 1U;
+    if (samples == 1U) {
+        RENDER_ONE(first_mask & last_mask);
+        return;
     }
+    RENDER_ONE(first_mask);
+    /* The whole samples between, in runs that wrap neither index: the
+     * loop is a load, a shift and a store (the edges' masks and the wraps
+     * out of it, which had it ~40 cycles a sample). */
+    uint32_t left = samples - 2U;
+    while (left != 0U) {
+        size_t n = left;
+        if (n > N / 2U - li) n = N / 2U - li;
+        if (n > N / 2U - pm) n = N / 2U - pm;
+        const i2slink_sample_t *ip = in + li;
+        i2slink_sample_t *op = out + pm;
+        for (size_t j = 0U; j < n; ++j) {
+            const uint32_t cur = ip[j];
+            op[j] = (uint16_t)((((prev << 16) | cur) << sh) >> 16);
+            prev = cur;
+        }
+        li += n;
+        pm += n;
+        if (li == N / 2U) li = 0U;
+        if (pm == N / 2U) pm = 0U;
+        left -= (uint32_t)n;
+    }
+    RENDER_ONE(last_mask);
+#undef RENDER_ONE
 }
 
 /* One word of the cycle (aligned offset), as the DMA should see it. */
@@ -429,7 +462,7 @@ __attribute__((unused)) static IRAM_ATTR void tx_shift_by(i2slink_t *link, uint3
 #define MOVE_ECHO_TIMEOUT_US 250000U
 #define FOLLOW_GRACE_CYCLES (3U * I2SLINK_CYCLE_US * CPU_MHZ)
 
-#if I2SLINK_TX_AUTO_SYNC_CODE
+#if I2SLINK_SLOT_TUNE_CODE
 /* Announce a move earlier by bits (a multiple of 16); made when echoed. */
 static IRAM_ATTR void move_announce(i2slink_t *link, uint32_t bits)
 {
@@ -492,7 +525,7 @@ static IRAM_ATTR void move_announce(i2slink_t *link, uint32_t bits)
 #define BITS_PER_US (32U * I2SLINK_FRAMES_PER_SECOND / 1000000U)
 #define DESC_BITS (8U * DESC_BYTES)
 
-#if I2SLINK_TX_AUTO_SYNC_CODE
+#if I2SLINK_SLOT_TUNE_CODE
 /* The TX position reference's uncertainty now, in cycles. */
 static inline IRAM_ATTR uint32_t tx_ref_error(const i2slink_t *link, uint32_t now)
 {
@@ -658,7 +691,7 @@ static IRAM_ATTR void align_from_report(i2slink_t *link, uint32_t report, uint32
     if (!TX_SYNC(link)) {
         return;
     }
-#if I2SLINK_TX_AUTO_SYNC_CODE
+#if I2SLINK_SLOT_TUNE_CODE
     if (link->move_seq != 0U) {
         if (torn_ok && echo == link->move_seq) {
             /* Echoed: the peer follows the move. Make it. */
@@ -727,8 +760,19 @@ static inline IRAM_ATTR uint32_t frame_crc(uint32_t len_word, const uint8_t *pay
     return esp_rom_crc32_le(esp_rom_crc32_le(0U, (const uint8_t *)&len_word, 4U), payload, length);
 }
 
+/* A write's cost, in CPU cycles (the cycle counter: no peripheral). */
+static inline IRAM_ATTR void write_timed(i2slink_t *link, uint32_t t0)
+{
+    const uint32_t dt = esp_cpu_get_cycle_count() - t0;
+    link->stats.write_cycles_total += dt;
+    if (dt > link->stats.write_cycles_max) {
+        link->stats.write_cycles_max = dt;
+    }
+}
+
 IRAM_ATTR void i2slink_write(i2slink_t *link, const uint8_t *payload, size_t length)
 {
+    const uint32_t t0 = esp_cpu_get_cycle_count();
     uint32_t sequence = link->tx_sequence + 1U;
     if (sequence == 0U) {
         sequence = 1U;
@@ -751,6 +795,7 @@ IRAM_ATTR void i2slink_write(i2slink_t *link, const uint8_t *payload, size_t len
         memcpy(logical + OFF_LEN, &len_word, 4U);
         memcpy(logical + OFF_H, &sequence, 4U);
         stream_store(logical, payload, length, l4);
+        const uint32_t t_render = esp_cpu_get_cycle_count();
         tx_render(link, off_t, 4U);
         MEMW();
         size_t done = 0U;
@@ -765,7 +810,10 @@ IRAM_ATTR void i2slink_write(i2slink_t *link, const uint8_t *payload, size_t len
         tx_render(link, OFF_H, 4U);
         MEMW();
         ++link->stats.writes;
-#if I2SLINK_TX_AUTO_SYNC_CODE
+        link->stats.write_render_cycles += esp_cpu_get_cycle_count() - t_render;
+        link->stats.write_bytes_total += length;
+        write_timed(link, t0);
+#if I2SLINK_SLOT_TUNE_CODE
         slot_sample(link);
 #endif
         return;
@@ -784,6 +832,8 @@ IRAM_ATTR void i2slink_write(i2slink_t *link, const uint8_t *payload, size_t len
     *(volatile uint32_t *)(cycle + OFF_H) = sequence;
     MEMW();
     ++link->stats.writes;
+    link->stats.write_bytes_total += length;
+    write_timed(link, t0);
 }
 
 IRAM_ATTR size_t i2slink_last_length(const i2slink_t *link)
@@ -1429,7 +1479,7 @@ void i2slink_test_sync_marker(i2slink_t *link, int marker)
 
 void i2slink_test_slot_tune(i2slink_t *link, bool on)
 {
-    link->slot_tune = on && TX_SYNC(link);
+    link->slot_tune = on && TX_SYNC(link) && I2SLINK_SLOT_TUNE_CODE;
     link->slot_n = 0U;
     link->tx_ref_ok = false;
     link->tx_seen_desc = -1;
@@ -1796,7 +1846,7 @@ esp_err_t i2slink_init(i2slink_t **out, const i2slink_config_t *config)
             return ESP_ERR_NO_MEM;
         }
         memcpy(link->tx_logical, link->tx_cycle, N);   /* shift 0: the same */
-        link->slot_tune = true;   /* slot tuning: on */
+        link->slot_tune = I2SLINK_SLOT_TUNE_CODE;   /* slot tuning: on where built */
         link->slot_fast_cycles = SLOT_FAST_US * CPU_MHZ;
         link->tx_seen_desc = -1;
     }
